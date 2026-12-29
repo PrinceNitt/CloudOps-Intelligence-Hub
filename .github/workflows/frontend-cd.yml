@@ -1,0 +1,121 @@
+name: Frontend CD
+
+# Push to main (frontend changes) deploys to staging; production runs via manual dispatch.
+# Uses its own GitHub environments (frontend-staging, frontend-production) and variables.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Frontend/**'
+      - '!Frontend/docs/**'
+      - '.github/workflows/frontend-cd.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target deployment environment
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-cd-${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'staging' }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/frontend-ci.yml
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: frontend-${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'staging' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: Frontend
+
+    env:
+      VITE_API_BASE_URL: ${{ vars.FRONTEND_API_BASE_URL }}
+      VITE_AUTH_ENABLED: 'true'
+      VITE_ENTRA_CLIENT_ID: ${{ vars.FRONTEND_ENTRA_CLIENT_ID }}
+      VITE_ENTRA_TENANT_ID: ${{ vars.FRONTEND_ENTRA_TENANT_ID }}
+      VITE_ENTRA_INSTANCE: ${{ vars.FRONTEND_ENTRA_INSTANCE }}
+      VITE_ENTRA_REDIRECT_URI: ${{ vars.FRONTEND_ENTRA_REDIRECT_URI }}
+      VITE_ENTRA_API_SCOPE: ${{ vars.FRONTEND_ENTRA_API_SCOPE }}
+      STATIC_WEB_APP_NAME: ${{ vars.FRONTEND_STATIC_WEB_APP_NAME }}
+      RESOURCE_GROUP: ${{ vars.FRONTEND_RESOURCE_GROUP }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required variables
+        run: |
+          missing=()
+          for name in VITE_API_BASE_URL VITE_ENTRA_CLIENT_ID VITE_ENTRA_TENANT_ID STATIC_WEB_APP_NAME RESOURCE_GROUP; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing frontend GitHub environment variables: ${missing[*]}" >&2
+            exit 1
+          fi
+          if [[ "${VITE_API_BASE_URL}" != https://* ]]; then
+            echo "FRONTEND_API_BASE_URL must use https." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          if [[ -f package-lock.json ]]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+
+      - name: Build
+        run: npm run build
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.FRONTEND_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # Short-lived retrieval instead of storing a long-lived deployment token as a secret.
+      - name: Get Static Web Apps deployment token
+        id: swa
+        run: |
+          token="$(az staticwebapp secrets list \
+            --name "${STATIC_WEB_APP_NAME}" \
+            --resource-group "${RESOURCE_GROUP}" \
+            --query properties.apiKey --output tsv)"
+          echo "::add-mask::${token}"
+          echo "token=${token}" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Azure Static Web Apps
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ steps.swa.outputs.token }}
+          action: upload
+          app_location: Frontend/dist
+          skip_app_build: true
+          skip_api_build: true
+
+      - name: Smoke test
+        run: |
+          host="$(az staticwebapp show \
+            --name "${STATIC_WEB_APP_NAME}" \
+            --resource-group "${RESOURCE_GROUP}" \
+            --query defaultHostname --output tsv)"
+          curl --fail --silent --show-error --output /dev/null "https://${host}/"
+          curl --fail --silent --show-error --output /dev/null "https://${host}/incidents"

@@ -1,0 +1,286 @@
+name: Backend CD
+
+# Push to main (API code changes) deploys the API to staging.
+# Infrastructure, migrations, and production releases run via manual dispatch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Backend/src/**'
+      - 'Backend/CloudOps.slnx'
+      - 'Backend/global.json'
+      - '.github/workflows/backend-cd.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target deployment environment
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      deploy_infra:
+        description: Deploy infrastructure (Backend/infra)
+        type: boolean
+        default: false
+      infra_what_if_only:
+        description: Infrastructure what-if preview only (no changes)
+        type: boolean
+        default: true
+      run_migrations:
+        description: Apply EF Core migrations and grant the app identity database access
+        type: boolean
+        default: false
+      deploy_api:
+        description: Deploy the Functions API
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-cd-${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'staging' }}
+  cancel-in-progress: false
+
+env:
+  TARGET_ENVIRONMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'staging' }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/backend-ci.yml
+
+  infra:
+    needs: ci
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy_infra }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: Backend
+
+    env:
+      CLOUDOPS_ENVIRONMENT: ${{ inputs.environment }}
+      RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      DEPLOYMENT_NAME: cloudops-${{ inputs.environment }}-${{ github.run_number }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      ENTRA_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ENTRA_API_CLIENT_ID: ${{ vars.ENTRA_API_CLIENT_ID }}
+      ENTRA_API_AUDIENCE: ${{ vars.ENTRA_API_AUDIENCE }}
+      ENTRA_API_REQUIRED_SCOPE: ${{ vars.ENTRA_API_REQUIRED_SCOPE }}
+      ENTRA_API_APPROVER_SCOPE: ${{ vars.ENTRA_API_APPROVER_SCOPE }}
+      ENTRA_API_ADDITIONAL_ISSUERS: ${{ vars.ENTRA_API_ADDITIONAL_ISSUERS }}
+      SQL_ADMIN_LOGIN: ${{ vars.SQL_ADMIN_LOGIN }}
+      SQL_ADMIN_OBJECT_ID: ${{ vars.SQL_ADMIN_OBJECT_ID }}
+      SQL_ADMIN_PRINCIPAL_TYPE: ${{ vars.SQL_ADMIN_PRINCIPAL_TYPE }}
+      SQL_ALLOW_AZURE_SERVICES: ${{ vars.SQL_ALLOW_AZURE_SERVICES }}
+      CORS_ALLOWED_ORIGINS: ${{ vars.CORS_ALLOWED_ORIGINS }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required variables
+        run: |
+          missing=()
+          for name in RESOURCE_GROUP AZURE_LOCATION ENTRA_TENANT_ID ENTRA_API_CLIENT_ID ENTRA_API_REQUIRED_SCOPE SQL_ADMIN_LOGIN SQL_ADMIN_OBJECT_ID; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing GitHub environment variables for '${CLOUDOPS_ENVIRONMENT}': ${missing[*]}" >&2
+            exit 1
+          fi
+          # Unset optional values fall back to bicepparam defaults.
+          [[ -n "${SQL_ALLOW_AZURE_SERVICES}" ]] || echo "SQL_ALLOW_AZURE_SERVICES=true" >> "$GITHUB_ENV"
+          [[ -n "${SQL_ADMIN_PRINCIPAL_TYPE}" ]] || echo "SQL_ADMIN_PRINCIPAL_TYPE=Group" >> "$GITHUB_ENV"
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Ensure resource group
+        run: az group create --name "${RESOURCE_GROUP}" --location "${AZURE_LOCATION}" --output none
+
+      - name: Lint Bicep
+        run: az bicep build --file infra/main.bicep --stdout > /dev/null
+
+      - name: What-if
+        run: >
+          az deployment group what-if
+          --resource-group "${RESOURCE_GROUP}"
+          --template-file infra/main.bicep
+          --parameters infra/main.bicepparam
+
+      - name: Deploy
+        if: ${{ !inputs.infra_what_if_only }}
+        run: >
+          az deployment group create
+          --name "${DEPLOYMENT_NAME}"
+          --resource-group "${RESOURCE_GROUP}"
+          --template-file infra/main.bicep
+          --parameters infra/main.bicepparam
+          --query properties.outputs
+          --output json
+
+  migrations:
+    needs: [ci, infra]
+    if: >-
+      ${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_migrations &&
+      needs.ci.result == 'success' && (needs.infra.result == 'success' || needs.infra.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: Backend
+
+    env:
+      SQL_SERVER_FQDN: ${{ vars.AZURE_SQL_SERVER_FQDN }}
+      SQL_DATABASE: ${{ vars.AZURE_SQL_DATABASE }}
+      APP_IDENTITY_NAME: ${{ vars.AZURE_APP_IDENTITY_NAME }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required variables
+        run: |
+          if [[ -z "${SQL_SERVER_FQDN}" || -z "${SQL_DATABASE}" || -z "${APP_IDENTITY_NAME}" ]]; then
+            echo "AZURE_SQL_SERVER_FQDN, AZURE_SQL_DATABASE, and AZURE_APP_IDENTITY_NAME must be set for '${TARGET_ENVIRONMENT}'." >&2
+            exit 1
+          fi
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: Backend/global.json
+
+      - name: Install dotnet-ef
+        run: dotnet tool install --global dotnet-ef --version 10.0.*
+
+      - name: Restore and build Infrastructure
+        run: |
+          dotnet restore src/CloudOps.Infrastructure/CloudOps.Infrastructure.csproj
+          dotnet build src/CloudOps.Infrastructure/CloudOps.Infrastructure.csproj --configuration Release --no-restore
+
+      # The deployment principal must be a member of the SQL Entra admin group.
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Apply EF Core migrations
+        run: |
+          export ConnectionStrings__CloudOpsDb="Server=tcp:${SQL_SERVER_FQDN},1433;Database=${SQL_DATABASE};Authentication=Active Directory Default;Encrypt=True;TrustServerCertificate=False;Connection Timeout=60;"
+          chmod +x scripts/migrate-db.sh
+          ./scripts/migrate-db.sh --configuration Release
+
+      - name: Install go-sqlcmd (signed Microsoft package)
+        run: |
+          # go-sqlcmd supports ActiveDirectoryDefault; the image's ODBC sqlcmd does not.
+          if ! dpkg -s packages-microsoft-prod >/dev/null 2>&1; then
+            curl -sSL -o "${RUNNER_TEMP}/packages-microsoft-prod.deb" \
+              "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb"
+            sudo dpkg -i "${RUNNER_TEMP}/packages-microsoft-prod.deb"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y sqlcmd
+          echo "SQLCMD_BIN=$(dpkg -L sqlcmd | grep -E '/bin/sqlcmd$' | head -n 1)" >> "$GITHUB_ENV"
+
+      - name: Grant Function App identity database access
+        run: |
+          chmod +x scripts/grant-sql-access.sh
+          ./scripts/grant-sql-access.sh "${SQL_SERVER_FQDN}" "${SQL_DATABASE}" "${APP_IDENTITY_NAME}"
+
+  deploy-api:
+    needs: [ci, infra, migrations]
+    if: >-
+      ${{ always() && needs.ci.result == 'success' &&
+      (needs.infra.result == 'success' || needs.infra.result == 'skipped') &&
+      (needs.migrations.result == 'success' || needs.migrations.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.deploy_api) }}
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'staging' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: Backend
+
+    env:
+      FUNCTION_APP_NAME: ${{ vars.AZURE_FUNCTIONAPP_NAME }}
+      RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required variables
+        run: |
+          if [[ -z "${FUNCTION_APP_NAME}" || -z "${RESOURCE_GROUP}" ]]; then
+            echo "AZURE_FUNCTIONAPP_NAME and AZURE_RESOURCE_GROUP must be set for '${TARGET_ENVIRONMENT}'." >&2
+            exit 1
+          fi
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: Backend/global.json
+
+      - name: Publish
+        run: >
+          dotnet publish src/CloudOps.Functions/CloudOps.Functions.csproj
+          --configuration Release
+          --output artifacts/functions
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Flex Consumption
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ vars.AZURE_FUNCTIONAPP_NAME }}
+          package: Backend/artifacts/functions
+          sku: flexconsumption
+
+      - name: Smoke test
+        run: |
+          host="$(az functionapp show \
+            --name "${FUNCTION_APP_NAME}" \
+            --resource-group "${RESOURCE_GROUP}" \
+            --query defaultHostName --output tsv)"
+          for attempt in 1 2 3 4 5 6; do
+            if curl --fail --silent --show-error "https://${host}/health/live"; then
+              echo
+              break
+            fi
+            if [[ "${attempt}" == 6 ]]; then
+              echo "Liveness check failed for https://${host}/health/live" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          # Business routes must reject anonymous callers once deployed.
+          status="$(curl --silent --output /dev/null --write-out '%{http_code}' "https://${host}/api/incidents?pageNumber=1&pageSize=1")"
+          if [[ "${status}" != "401" ]]; then
+            echo "Expected 401 from an anonymous business request, got ${status}." >&2
+            exit 1
+          fi

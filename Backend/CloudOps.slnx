@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path="../CLAUDE.md" />
+    <File Path="global.json" />
+    <File Path="../README.md" />
+  </Folder>
+  <Project Path="src/CloudOps.Application/CloudOps.Application.csproj" />
+  <Project Path="src/CloudOps.Domain/CloudOps.Domain.csproj" />
+  <Project Path="src/CloudOps.Functions/CloudOps.Functions.csproj" />
+  <Project Path="src/CloudOps.Http/CloudOps.Http.csproj" />
+  <Project Path="src/CloudOps.Infrastructure/CloudOps.Infrastructure.csproj" />
+  <Project Path="tests/CloudOps.Tests/CloudOps.Tests.csproj" />
+</Solution>

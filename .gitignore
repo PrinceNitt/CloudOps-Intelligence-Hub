@@ -1,0 +1,63 @@
+# =============================================================================
+# CloudOps Intelligence Hub — .gitignore (Backend: .NET, Frontend: Node.js/Vite)
+# =============================================================================
+
+## macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+## Editors
+.vscode/
+!.vscode/settings.json
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.vs/
+
+## Environment files (never commit real values; examples are committed)
+.env
+.env.*
+!.env.example
+
+# -----------------------------------------------------------------------------
+# Backend (.NET)
+# -----------------------------------------------------------------------------
+Backend/**/bin/
+Backend/**/obj/
+Backend/artifacts/
+Backend/TestResults/
+Backend/.local/
+Backend/migrations.sql
+*.dll
+*.pdb
+*.exe
+*.nupkg
+nuget.config
+
+## Azure Functions
+local.settings.json
+!local.settings.json.example
+
+# -----------------------------------------------------------------------------
+# Frontend (Node.js / Vite)
+# -----------------------------------------------------------------------------
+Frontend/node_modules/
+Frontend/dist/
+Frontend/coverage/
+Frontend/.vite/
+npm-debug.log*
+
+# -----------------------------------------------------------------------------
+# Test results, coverage, temporary files
+# -----------------------------------------------------------------------------
+test-results/
+TestResults/
+coverage/
+.coverage/
+*.trx
+*.tmp
+*.log

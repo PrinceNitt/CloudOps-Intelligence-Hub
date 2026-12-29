@@ -1,0 +1,52 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.15" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <!-- Pin Newtonsoft.Json above the vulnerable 9.0.1 (GHSA-5crp-9r3c-p9vr) -->
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\CloudOps.Domain\CloudOps.Domain.csproj" />
+    <ProjectReference Include="..\..\src\CloudOps.Application\CloudOps.Application.csproj" />
+    <ProjectReference Include="..\..\src\CloudOps.Infrastructure\CloudOps.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\CloudOps.Http\CloudOps.Http.csproj" />
+    <ProjectReference Include="..\..\src\CloudOps.Functions\CloudOps.Functions.csproj">
+      <Aliases>FunctionsHost</Aliases>
+    </ProjectReference>
+  </ItemGroup>
+
+  <!-- Tests must not import Functions local.settings.json. It is gitignored
+       and may contain local secrets. -->
+  <Target Name="ExcludeFunctionsLocalSettings" BeforeTargets="AssignTargetPaths;PrepareForBuild;GetCopyToOutputDirectoryItems">
+    <ItemGroup>
+      <None Remove="@(None)" Condition="'%(Filename)%(Extension)' == 'local.settings.json'" />
+      <Content Remove="@(Content)" Condition="'%(Filename)%(Extension)' == 'local.settings.json'" />
+      <_SourceItemsToCopyToOutputDirectory Remove="@(_SourceItemsToCopyToOutputDirectory)" Condition="'%(Filename)%(Extension)' == 'local.settings.json'" />
+    </ItemGroup>
+  </Target>
+
+</Project>
